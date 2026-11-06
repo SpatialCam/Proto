@@ -207,3 +207,80 @@ service EdgeEventService {
   // 클립 크기(기본 360p15 ≈ 1 MB)가 gRPC 기본 수신 상한(4 MB)과 무관하도록 청크로 나눈다.
   rpc StreamVideoClip(stream ClipChunk) returns (Ack);
 }
+
+
+// ─────────────── 프로필 동기화 (서버 → 엣지, REQ-02) ───────────────
+//
+// 사용자가 앱에서 Unknown 에 이름을 붙이면(등록/병합/이름 변경/삭제) 그 결과를 엣지 갤러리에 반영한다.
+//
+// 방향: 엣지가 묻는다(unary polling). 가정용 엣지는 NAT 뒤라 서버가 먼저 연결할 수 없다.
+//   엣지는 주기(기본 10 s, 설정)마다 "마지막으로 적용한 version 이후 변경분"을 요청한다.
+//   등록은 드문 사건이라 장수명 스트림(keepalive, 재연결, 서버 측 구독자 관리)을 둘 이유가 없다.
+//   반영 지연 상한 = 주기. 실시간 push 가 필요해지면 별도 RPC 로 추가한다(이 RPC 는 그대로).
+//
+// version: 서버가 프로필 변경마다 부여하는 단조 증가 int64. 한 camera_id 안에서만 증가하면 충분하다
+//   (전역 시퀀스도 만족). 삭제도 version 을 먹는 tombstone 으로 남겨야 엣지가 삭제를 알 수 있다.
+//
+// 엣지 적용 계약:
+//   - 변경 적용은 멱등이다. 엣지는 version 을 갤러리와 함께 저장하므로, 크래시 후 같은 변경을
+//     다시 받을 수 있다.
+//   - 등록된 프로필의 id 는 서버가 발급한다(불투명 문자열). 이후 EventDTO.profile_id 는 이 id,
+//     profile_known=true 로 나간다. 엣지 로컬 unknown-N 은 merged_from 으로만 참조된다.
+//
+// 상태 코드: SendMetadata 와 같은 분류. 일시 장애 = UNAVAILABLE(다음 주기에 재시도).
+//   camera_id 공백 = INVALID_ARGUMENT. 서버 미구현 = UNIMPLEMENTED(엣지는 보관 중인 프로필로
+//   계속 동작하고 느린 주기로 다시 묻는다).
+
+message ProfileChangesRequest {
+  string camera_id     = 1;
+  int64  since_version = 2;   // 엣지가 마지막으로 적용한 version. 0 = 처음(전체 요청)
+  int32  max_changes   = 3;   // 응답 1건의 변경 상한. 0 = 서버 기본. 임베딩(≈2 KB)이 실릴 수 있어 페이지를 나눈다
+}
+
+// 프로필 생성 또는 갱신(이름 변경 포함). 같은 profile_id 가 다시 오면 덮어쓴다.
+message ProfileUpsert {
+  string profile_id   = 1;    // 서버 발급, 불투명 문자열
+  string display_name = 2;    // 사용자가 붙인 이름
+  // 이 프로필로 합쳐지는 엣지 로컬 Unknown id (같은 camera_id 의 unknown-N).
+  // 트랙 파편화로 한 사람이 여러 Unknown 으로 갈라진 경우 사용자가 한 번에 묶는다.
+  // 엣지는 로컬에 남아 있는 것들의 관측을 합쳐 새 프로필로 만들고, 원래 Unknown 들은 지운다.
+  // 엣지에 없는 id 는 무시한다(이미 축출/병합됨).
+  repeated string merged_from = 3;
+  // 대표 Re-ID 임베딩 (OSNet 512-d, L2 정규화). 서버가 UnknownData.embedding 으로 받아 둔 값.
+  // 엣지 갤러리에 merged_from 이 하나도 남아 있지 않을 때만 쓰는 후퇴 경로다.
+  //   (엣지 갤러리는 정상 종료 때만 저장 → 크래시/전원 차단이면 그 세션 Unknown 이 사라진다.
+  //    Top-N 축출, 재설치도 같다.) merged_from 이 로컬에 있으면 로컬 관측 누적이 우선한다.
+  // 비어 있을 수 있음. 차원이 엣지 갤러리와 다르면 엣지는 무시한다.
+  repeated float embedding = 4;
+}
+
+// 프로필 삭제(tombstone). 엣지는 그 프로필을 갤러리에서 지운다(없으면 무시).
+message ProfileRemove {
+  string profile_id = 1;
+}
+
+message ProfileChange {
+  int64 version = 1;          // 이 변경의 version. 응답 안에서 오름차순
+  oneof change {
+    ProfileUpsert upsert = 2;
+    ProfileRemove remove = 3;
+  }
+}
+
+message ProfileChangesResponse {
+  repeated ProfileChange changes = 1;   // version 오름차순, 모두 > since_version (reset 이면 전체)
+  // 엣지가 이 응답을 전부 적용한 뒤 저장할 version. 다음 요청의 since_version.
+  // 변경이 없으면 since_version 과 같다(reset 일 때는 예외).
+  int64 version  = 2;
+  bool  has_more = 3;   // true 면 엣지는 주기를 기다리지 않고 version 으로 바로 다시 요청
+  // true = since_version 기준의 변경분을 줄 수 없다(서버 DB 초기화로 엣지 version 이 더 크다,
+  //   또는 오래된 tombstone 을 정리함). 이때 changes 는 since_version=0 으로 본 전체 현재 상태(삭제 제외)다.
+  // 엣지는 서버발 프로필을 전부 지우고 받은 것으로 다시 채운다(로컬 Unknown 은 건드리지 않는다).
+  // 페이지가 나뉘면 reset=true 는 첫 페이지에만 온다. 이후 페이지는 반환된 version 으로 이어 요청한다.
+  bool  reset    = 4;
+}
+
+service ProfileSyncService {
+  // getProfileChanges (unary) — since_version 이후 프로필 변경분 조회.
+  rpc GetProfileChanges(ProfileChangesRequest) returns (ProfileChangesResponse);
+}
