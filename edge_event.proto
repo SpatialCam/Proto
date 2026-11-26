@@ -98,6 +98,16 @@ message UnknownData {
   string best_profile_id = 5;   // 그 후보 — 서버가 "혹시 이 사람?" 제안에 쓸 수 있음
 }
 
+// 이벤트 장면에 함께 있던 대상 1개 (주체 제외). EventDTO.present 의 원소.
+// 주체와 같은 의미의 필드만 둔다 — 서버는 주체/동반을 role 로만 구분해 같은 규칙(로컬 id → 등록 프로필)으로 해석한다.
+message SceneObject {
+  int32  track_id      = 1;
+  int32  class_id      = 2;   // 엣지의 판정 대상 클래스만 (기본 person / cat / dog). 가구 등 정적 객체는 넣지 않는다
+  Rect   box           = 3;   // EventDTO.box 와 같은 좌표계 (원본 프레임 px, frame_width/height 기준)
+  string profile_id    = 4;   // EventDTO.profile_id 와 같은 의미. Re-ID 해석 전이거나 비대상 클래스면 빈 값
+  bool   profile_known = 5;   // true = 사용자 등록 프로필, false = 임시 unknown-N 또는 미해석
+}
+
 // ─────────────── envelope ───────────────
 
 message EventDTO {
@@ -152,6 +162,14 @@ message EventDTO {
   // 축소 비율(keyframe 실제 폭 / frame_width)을 구하는 데 쓴다.
   int32     frame_width       = 16;
   int32     frame_height      = 17;
+
+  // 장면 동반 대상 (REQ-03 "누구와 함께 있을 때" 검색). 주체(track_id/box/profile_id 위 필드)는 넣지 않는다.
+  // 기준 = 이벤트를 판정한 프레임의 스냅샷. 트랙 소멸 후 판정되는 이벤트(LOITERING ENDED, TRANSIT EXITED_FRAME,
+  //   관측 단절 ENDED)는 주체의 마지막 관측 프레임 시점 목록이다 — box·profile 과 같은 시점.
+  // 그 프레임에 실제로 관측된 트랙만 (미매칭으로 box 가 고정된 트랙 제외). 상한은 엣지 설정(기본 16).
+  // 비어 있음 = 동반 대상 없음 또는 구 엣지 — 수신 측은 둘을 구분하지 않는다.
+  // 필드 추가만 → 구 수신 측은 무시 (proto3 하위 호환). 이벤트 수용 시점에 고정되므로 재전송해도 같은 값.
+  repeated SceneObject present = 18;
 }
 
 // sendMetadata 응답. 최소 ack — 수신/수용 여부만.
