@@ -146,6 +146,12 @@ message EventDTO {
   // 한 번 wall clock 으로 환산해 고정한다 → 몇 시간 뒤 전송돼도 발생 시각 유지.
   // 서버의 시간 정렬/검색 기준. 엣지 시계가 NTP 로 맞춰져 있다는 배포 전제.
   int64     wall_time_unix_ms = 15;
+
+  // 이벤트를 판정한 프레임의 크기 — 원본 프레임 px, 0 = 모름 (구 엣지, 프레임 없이 닫힌 관측 단절 ENDED).
+  // box 와 같은 좌표계. 서버는 클립 해상도로 축소된 대표 프레임(keyframe_jpeg)에서 box 를 crop 할 때
+  // 축소 비율(keyframe 실제 폭 / frame_width)을 구하는 데 쓴다.
+  int32     frame_width       = 16;
+  int32     frame_height      = 17;
 }
 
 // sendMetadata 응답. 최소 ack — 수신/수용 여부만.
