@@ -119,10 +119,12 @@ enum PlaceRelation {
 }
 
 message PlaceObject {
-  int32         class_id = 1;   // COCO class id. 기본 대상: couch 57·bed 59·chair 56·bench 13·dining table 60·tv 62·
-                                //   refrigerator 72·oven 69·sink 71·toilet 61·microwave 68 (엣지 설정으로 바뀔 수 있음).
+  int32         class_id = 1;   // COCO class id. 대상 목록의 원천은 엣지 설정(PLACE_CLASSES) — 기본: couch 57·bed 59·chair 56·
+                                //   bench 13·dining table 60·tv 62·refrigerator 72·oven 69·sink 71·toilet 61·microwave 68.
                                 //   수신 측은 모르는 class_id 도 저장하되 표시·문장 수식어는 생략한다.
-  Rect          box      = 2;   // EventDTO.box 와 같은 좌표계 (원본 프레임 px, frame_width/height 기준)
+                                //   같은 class_id 가 둘 올 수 있다(소파 2개 등) — box 로 구분.
+  Rect          box      = 2;   // 가구 박스. EventDTO.box 와 같은 좌표계(원본 프레임 px, frame_width/height 기준).
+                                //   이벤트를 판정한 시점의 평활 박스(가려져 있었으면 마지막 관측값).
   PlaceRelation relation = 3;   // 모르는 값은 거부하지 않고 원래 숫자로 저장, 수식어는 생략
 }
 
@@ -191,8 +193,9 @@ message EventDTO {
 
   // 주체의 가구·고정물 기준 위치. 엣지는 확실한 순으로 0~2개를 싣는다(수신 측은 상한 4, 넘는 것은 버림).
   // 시점(타입별):
-  //   LOITERING STARTED = 정착 구간 판정 시점(1 s 다수결) / LOITERING ENDED = 그 체류 구간의 다수결(마지막 반경 내 관측까지)
-  //   FALL = 넘어지기 직전 위치(낙하 전 1 s 다수결 — "소파에서 넘어졌다")
+  //   LOITERING STARTED = 정착 구간 판정 시점(1 s 다수결) / LOITERING ENDED = 그 체류 구간의 다수결(마지막 반경 내 관측까지).
+  //     다수결은 표본의 60 % 이상일 때만 싣는다 → STARTED 에 있던 관계가 ENDED 에는 없을 수 있다(수신 측은 episode 로 합쳐 해석).
+  //   FALL = 넘어지기 직전 위치(낙하가 시작되기 전 1 s 다수결 — "소파에서 넘어졌다")
   //   TRANSIT SETTLED = 도착해 정착한 지점(B) / TRANSIT EXITED_FRAME = 비움
   //   UNKNOWN_DETECTED = 비움
   // 비어 있음 = 관계 없음 또는 구 엣지 — 수신 측은 둘을 구분하지 않는다. 필드 추가만 → 구 수신 측은 무시.
