@@ -92,8 +92,10 @@ message TransitData {
 
 message UnknownData {
   string profile_id      = 1;   // 엣지가 만든 임시 id (unknown-N, 카메라 로컬). 등록 시 서버가 이 id 로 이름을 붙임
-  repeated float embedding = 2; // L2 정규화 Re-ID 특징 (OSNet 512-d) — Pinecone 등록용. proto3 repeated 스칼라는 기본 packed
-  bytes  snapshot_jpeg   = 3;   // 박스 crop JPEG — 푸시 알림/등록 화면 썸네일
+  repeated float embedding = 2; // L2 정규화 Re-ID 특징 (OSNet 512-d) — 서버 Postgres(후보 제안·프로필 대표 임베딩). proto3 repeated 스칼라는 기본 packed
+  bytes  snapshot_jpeg   = 3;   // 박스 crop JPEG — 등록 화면 썸네일
+  // embedding·snapshot_jpeg 는 생체 특징정보 — 프로필 삭제 시 서버가 원본(raw)에서도 지운다(Server DetectionEraser).
+  // 이 메시지에 얼굴·생체 관련 필드를 추가하면 서버의 삭제 규칙도 함께 갱신할 것.
   float  best_score      = 4;   // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있었음)
   string best_profile_id = 5;   // 그 후보 — 서버가 "혹시 이 사람?" 제안에 쓸 수 있음
 }
@@ -106,6 +108,22 @@ message SceneObject {
   Rect   box           = 3;   // EventDTO.box 와 같은 좌표계 (원본 프레임 px, frame_width/height 기준)
   string profile_id    = 4;   // EventDTO.profile_id 와 같은 의미. Re-ID 해석 전이거나 비대상 클래스면 빈 값
   bool   profile_known = 5;   // true = 사용자 등록 프로필, false = 임시 unknown-N 또는 미해석
+}
+
+// 주체와 가구·고정물의 공간 관계 (REQ-03 "소파 위에서", "TV 앞에서" 검색). EventDTO.places 의 원소.
+// 엣지가 같은 프레임 안의 2D 배치(겹침·발끝 위치)와 상대 깊이 비교로 판정한다(서버는 판정하지 않음).
+enum PlaceRelation {
+  PLACE_RELATION_UNSPECIFIED = 0;   // 수신 측은 저장하지 않는다
+  PLACE_RELATION_ON          = 1;   // 위 (소파에 앉음·누움, 반려동물이 침대 위)
+  PLACE_RELATION_IN_FRONT    = 2;   // 앞 (소파 바로 앞에 섬, TV 앞에 앉음)
+}
+
+message PlaceObject {
+  int32         class_id = 1;   // COCO class id. 기본 대상: couch 57·bed 59·chair 56·bench 13·dining table 60·tv 62·
+                                //   refrigerator 72·oven 69·sink 71·toilet 61·microwave 68 (엣지 설정으로 바뀔 수 있음).
+                                //   수신 측은 모르는 class_id 도 저장하되 표시·문장 수식어는 생략한다.
+  Rect          box      = 2;   // EventDTO.box 와 같은 좌표계 (원본 프레임 px, frame_width/height 기준)
+  PlaceRelation relation = 3;   // 모르는 값은 거부하지 않고 원래 숫자로 저장, 수식어는 생략
 }
 
 // ─────────────── envelope ───────────────
@@ -127,7 +145,7 @@ message EventDTO {
   // transmit 레이어에서 채움 (graph::Event 엔 없음 — 카메라 정체성은 배포 속성).
   string    camera_id    = 6;
 
-  // describe() 출력 — 서버 벡터 임베딩(Pinecone)용 시맨틱 태그.
+  // describe() 출력 — 엣지의 영어 태그(로그, 6-3 전까지 피드 설명). 서버 검색(Qdrant) 문장은 서버 렌더러가 정형 필드로 만든다.
   string    semantic_tag = 7;
 
   // type별 데이터 (std::variant<LoiteringData, FallData, TransitData> 대응).
@@ -170,6 +188,15 @@ message EventDTO {
   // 비어 있음 = 동반 대상 없음 또는 구 엣지 — 수신 측은 둘을 구분하지 않는다.
   // 필드 추가만 → 구 수신 측은 무시 (proto3 하위 호환). 이벤트 수용 시점에 고정되므로 재전송해도 같은 값.
   repeated SceneObject present = 18;
+
+  // 주체의 가구·고정물 기준 위치. 엣지는 확실한 순으로 0~2개를 싣는다(수신 측은 상한 4, 넘는 것은 버림).
+  // 시점(타입별):
+  //   LOITERING STARTED = 정착 구간 판정 시점(1 s 다수결) / LOITERING ENDED = 그 체류 구간의 다수결(마지막 반경 내 관측까지)
+  //   FALL = 넘어지기 직전 위치(낙하 전 1 s 다수결 — "소파에서 넘어졌다")
+  //   TRANSIT SETTLED = 도착해 정착한 지점(B) / TRANSIT EXITED_FRAME = 비움
+  //   UNKNOWN_DETECTED = 비움
+  // 비어 있음 = 관계 없음 또는 구 엣지 — 수신 측은 둘을 구분하지 않는다. 필드 추가만 → 구 수신 측은 무시.
+  repeated PlaceObject places = 19;
 }
 
 // sendMetadata 응답. 최소 ack — 수신/수용 여부만.
