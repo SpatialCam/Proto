@@ -169,7 +169,11 @@ message EventDTO {
   // 엣지는 저장 후 재전송(at-least-once)하므로 같은 이벤트가 두 번 올 수 있다
   // (서버 저장 후 ack 유실). 서버는 event_id 를 unique key 로 중복을 버린다.
   // 형식: "<camera_id>-<process_start_unix_ms>-<seq>" — 엣지 프로세스 안에서 유일,
-  // 재시작해도 시작 시각이 달라 충돌하지 않는다. 서버는 불투명 문자열로만 다룰 것.
+  // 재시작해도 시작 시각이 달라 충돌하지 않는다. 서버는 접두어 검사 외에는 불투명 문자열로 다룬다.
+  // 접두어 계약(사용자 결정 12-03): event_id 는 반드시 "<인증된 camera_id>-" 로 시작한다. 서버는 기기 인증으로
+  // 확인한 camera_id 로 이를 검사하고, 아니면 PERMISSION_DENIED(그 레코드만 dead-letter)로 거부한다.
+  // 이유: 형식이 추측 가능해 다른 카메라 기기가 남의 다음 event_id 를 미리 차지(클립 선점 → 진짜 클립 거부)할 수 있었다.
+  // 같은 규칙이 ClipHeader.event_id·extra_event_ids 에도 적용된다. episode_id 는 검사 대상이 아니다(묶음 키일 뿐).
   string    event_id          = 14;
 
   // 발생 시각 (Unix epoch, ms, UTC). 엣지 내부 steady 시각을 이벤트 수용 시점에
@@ -235,6 +239,8 @@ message Ack {
 // 수신 측 계약:
 //   - 클립이 EventDTO 보다 먼저 올 수 있다(메타가 엣지 backlog 에 있는 동안) → event_id 로 upsert 결합.
 //   - 같은 event_id 재전송 = 같은 내용 → 덮어쓰기(멱등). 엣지는 실패 시 처음부터 다시 보낸다(resume 없음).
+//     덮어쓰기는 같은 카메라에서만: 다른 카메라 소유의 event_id(클립·이벤트 행)면 PERMISSION_DENIED.
+//   - event_id·extra_event_ids 는 "<인증된 camera_id>-" 로 시작해야 한다(EventDTO.event_id 접두어 계약). 아니면 PERMISSION_DENIED.
 //   - 불완전 스트림(취소/오류, 수신 바이트 ≠ total_bytes)은 저장하지 않는다.
 //   - 상태 코드 규칙은 SendMetadata 와 같다: 일시 장애 = UNAVAILABLE(엣지 재시도),
 //     형식 위반 = INVALID_ARGUMENT(엣지 dead-letter).
