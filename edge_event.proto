@@ -200,6 +200,21 @@ message EventDTO {
   //   UNKNOWN_DETECTED = 비움
   // 비어 있음 = 관계 없음 또는 구 엣지 — 수신 측은 둘을 구분하지 않는다. 필드 추가만 → 구 수신 측은 무시.
   repeated PlaceObject places = 19;
+
+  // 판정 시각 (Unix epoch, ms, UTC) — 엣지가 이 이벤트를 판정한 프레임의 시각.
+  // box, frame_width/height, 그리고 이 이벤트 클립의 대표 프레임(ClipHeader.keyframe_jpeg)이 이 시점의 것이다.
+  //   (UnknownDetected 는 얼굴 사진을 고른 프레임 = snapshot_jpeg 와 box 의 시점. present 의 시점은 위 present 주석을 따른다.)
+  // wall_time_unix_ms(발생 시각)와의 관계: 판정 ≥ 발생. 엣지는 발생 시각을 판정보다 앞당겨 싣는다(행동 직전부터 보이게):
+  //   LOITERING STARTED ≈ 판정 − (체류 판정 시간 + 여유), FALL ≈ 판정 − (낙하 창 + 여유), TRANSIT ≈ 판정 − 여유,
+  //   UNKNOWN_DETECTED = 해석 시각, 사진이 더 늦은 프레임이면 판정 = 사진 시각(엣지 대기 상한 FACE_WAIT_SEC, 기본 30 s).
+  //   트랙 소멸 뒤 판정되는 이벤트는 판정 = 박스의 시점: TRANSIT EXITED_FRAME = 주체의 마지막 관측, LOITERING ENDED =
+  //   마지막 반경 내 관측(= 발생 시각과 같음). 관측 단절 ENDED 도 발생 시각과 같다. 이들은 대표 프레임이 없다(주체가 사라진 뒤).
+  // 두 값은 같은 순간에 같은 방식(steady 간격 → 벽시계)으로 환산된다 → 차이(판정 − 발생)는 엣지 시계 보정과 무관하게 정확하다.
+  // 쓰임: 대표 프레임·박스가 발생 몇 초 뒤의 장면인지(= judged_wall_ms − wall_time_unix_ms), 사진이 찍힌 벽시계 시각,
+  //   클립 안 판정 위치(= judged_wall_ms − ClipHeader.start_wall_ms).
+  // 0 = 모름(이 필드 이전의 엣지) → 수신 측은 wall_time_unix_ms 로 후퇴(기존 동작). 엣지 클립 병합 시 extra_event_ids 의
+  //   이벤트도 각자 자기 EventDTO 의 값을 갖는다(대표 프레임은 대표 이벤트의 것 — ClipHeader 주석).
+  int64     judged_wall_ms = 20;
 }
 
 // sendMetadata 응답. 최소 ack — 수신/수용 여부만.
