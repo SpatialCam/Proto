@@ -94,10 +94,17 @@ message UnknownData {
   string profile_id      = 1;   // 엣지가 만든 임시 id (unknown-N, 카메라 로컬). 등록 시 서버가 이 id 로 이름을 붙임
   repeated float embedding = 2; // L2 정규화 Re-ID 특징 (OSNet 512-d) — 서버 Postgres(후보 제안·프로필 대표 임베딩). proto3 repeated 스칼라는 기본 packed
   bytes  snapshot_jpeg   = 3;   // 박스 crop JPEG — 등록 화면 썸네일
-  // embedding·snapshot_jpeg 는 생체 특징정보 — 프로필 삭제 시 서버가 원본(raw)에서도 지운다(Server DetectionEraser).
+  // embedding·snapshot_jpeg·scene_jpeg 는 생체 특징정보 — 프로필 삭제 시 서버가 원본(raw)에서도 지운다(Server DetectionEraser).
   // 이 메시지에 얼굴·생체 관련 필드를 추가하면 서버의 삭제 규칙도 함께 갱신할 것.
   float  best_score      = 4;   // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있었음)
   string best_profile_id = 5;   // 그 후보 — 서버가 "혹시 이 사람?" 제안에 쓸 수 있음
+  // 후보 사진을 고른 프레임의 전체 화면 JPEG — snapshot_jpeg 를 잘라 낸 바로 그 프레임(등록 화면 "장면 전체").
+  // 시점·좌표: EventDTO.judged_wall_ms·box·frame_width/height 와 같은 프레임 → 수신 측은 이 화면에 box 를 그대로 그린다
+  //   (축소 비율 = 이 JPEG 의 실제 폭 / frame_width). 다른 이벤트의 대표 프레임을 빌려 쓸 필요가 없다.
+  // 크기: 엣지가 클립 대표 프레임(ClipHeader.keyframe_jpeg)과 같은 축소로 줄여 보낸다. 수신 측 크기 상한은 서버 설정.
+  // 비어 있을 수 있음(구 엣지, 인코딩 실패) — 수신 측은 지금처럼 같은 사람의 가까운 이벤트 대표 프레임으로 후퇴한다.
+  // 필드 추가만 → 구 수신 측은 무시 (proto3 하위 호환). 얼굴이 담기므로 snapshot_jpeg 와 같은 삭제 규칙을 따른다.
+  bytes  scene_jpeg      = 6;
 }
 
 // 이벤트 장면에 함께 있던 대상 1개 (주체 제외). EventDTO.present 의 원소.
@@ -207,7 +214,7 @@ message EventDTO {
 
   // 판정 시각 (Unix epoch, ms, UTC) — 엣지가 이 이벤트를 판정한 프레임의 시각.
   // box, frame_width/height, 그리고 이 이벤트 클립의 대표 프레임(ClipHeader.keyframe_jpeg)이 이 시점의 것이다.
-  //   (UnknownDetected 는 얼굴 사진을 고른 프레임 = snapshot_jpeg 와 box 의 시점. present 의 시점은 위 present 주석을 따른다.)
+  //   (UnknownDetected 는 얼굴 사진을 고른 프레임 = snapshot_jpeg·scene_jpeg 와 box 의 시점. present 의 시점은 위 present 주석을 따른다.)
   // wall_time_unix_ms(발생 시각)와의 관계: 판정 ≥ 발생. 엣지는 발생 시각을 판정보다 앞당겨 싣는다(행동 직전부터 보이게):
   //   LOITERING STARTED ≈ 판정 − (체류 판정 시간 + 여유), FALL ≈ 판정 − (낙하 창 + 여유), TRANSIT ≈ 판정 − 여유,
   //   UNKNOWN_DETECTED = 해석 시각, 사진이 더 늦은 프레임이면 판정 = 사진 시각(엣지 대기 상한 FACE_WAIT_SEC, 기본 30 s).
