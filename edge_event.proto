@@ -241,6 +241,13 @@ message ClipHeader {
   // 이벤트 시점 대표 프레임 JPEG — 서버 이미지 임베딩(ko-CLIP)·썸네일용.
   // 서버가 영상 디코더 없이 검색 인덱싱을 할 수 있게 엣지가 함께 보낸다. 비어 있을 수 있음.
   bytes  keyframe_jpeg = 12;
+  // 같은 클립을 함께 쓰는 다른 이벤트(엣지 클립 병합, 기본 꺼짐 — 엣지 CLIP_MERGE=1 일 때만 채움).
+  // 같은 순간 이벤트들(예: Loitering STARTED 와 같은 프레임의 Transit Settled)이 거의 같은 구간 클립을 각자
+  // 올리던 중복을 없앤다: 엣지는 클립 1개를 event_id(대표, 위치 기준 = event_wall_ms) + 여기 적힌 이벤트로 보낸다.
+  // 서버: 이 이벤트들도 같은 클립을 가리키게 연결한다(연결 표). 각 이벤트의 재생 위치는 그 이벤트의 wall_time − start_wall_ms.
+  // 모르는 서버(이 필드 이전)는 무시한다 → 여기 적힌 이벤트는 클립이 없는 것으로 보인다. 그래서 엣지 기본값은 꺼짐이고,
+  // 서버가 연결을 구현한 뒤에 켠다. event_id 와 중복되거나 비어 있는 값은 넣지 않는다. 최대 개수는 엣지가 제한(작게).
+  repeated string extra_event_ids = 13;
 }
 
 // client-streaming 메시지. 첫 메시지 = header 1개, 이후 data 조각(엣지 64 KB 단위).
