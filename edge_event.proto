@@ -339,8 +339,8 @@ message ClipHeader {
   // 비어 있지 않으면 이 클립은 이벤트 클립이 아니라 카메라 연속 녹화의 조각이다.
   // 형식 "<camera_id>-<process_start_unix_ms>-r<seq>"(EventDTO.event_id 와 같은 접두어 계약). run = 끊김 없는 녹화 한 번.
   // 엣지는 녹화가 필요하다고 판단하는 동안만 녹화한다(현재: 상한에 걸리지 않은 열린 Loitering 체류가 하나라도 있는 동안.
-  //   나중에 범위가 넓어져도 이 계약은 그대로다). 마지막 조각은 마지막 체류의 ENDED.wall_time_unix_ms + POST 까지 담은 뒤
-  //   끊는다(RUN_END). 녹화가 멈췄다 다시 시작하면 새 run 이고, run 사이는 이어지지 않는다.
+  //   나중에 범위가 넓어져도 이 계약은 그대로다). 마지막 조각은 마지막 체류의 ENDED.wall_time_unix_ms + POST 까지(마지막
+  //   열린 체류가 상한에 걸려 끝나면 그 상한 시각까지) 담은 뒤 끊는다(RUN_END). 녹화가 멈췄다 다시 시작하면 새 run 이고, run 사이는 이어지지 않는다.
   //   입력 끊김·재시작·종료(INTERRUPTED)면 엣지는 열린 체류도 닫으므로, 보통 한 체류는 한 run 안에만 있다.
   // run 안에서는 segment_index 가 0 부터 1 씩 늘고 end_wall_ms(k) == start_wall_ms(k+1) — 겹침·틈 0.
   //   조각의 end_wall_ms 는 배타적 끝 = 다음 조각 첫 키프레임 시각(마지막 조각은 마지막 프레임 + 1 프레임 길이) →
@@ -357,7 +357,7 @@ message ClipHeader {
   //   truncated = run 첫 조각이 요청한 시작(첫 체류 시작 − PRE)보다 늦게 시작함(링 부족), 또는 INTERRUPTED 로 잘림.
   // 시각: run 을 연 이벤트의 스탬프 하나를 기준으로 steady 간격만 옮긴다 → run 안의 값끼리는 정확하다. 다른 이벤트의
   //   wall_time 과는 환산 순간이 달라 어긋날 수 있다 — 보통 수 ms, 긴 run 에서는 벽시계 slew 로 수백 ms 까지
-  //   [계산: 2 h × 50 ppm ≈ 0.36 s]. in/out 계산에만 영향이 있다.
+  //   [계산: run 2 h × 50 ppm ≈ 0.36 s, 체류가 겹쳐 run 이 길면 비례]. in/out 계산에만 영향이 있다.
   // 서버:
   //   - (camera_id, recording_run_id, segment_index) 로 이벤트 클립과 따로 저장한다. 같은 키 재전송 = 덮어쓰기(멱등).
   //     조각은 재시도로 순서가 바뀌어 도착할 수 있다.
@@ -370,20 +370,23 @@ message ClipHeader {
   //     "video/mp4" 조각인데 segment_init_size = 0.
   //   - 버리고 수용: 조각의 keyframe_jpeg·extra_event_ids, recording_run_id 가 빈 클립의 15–18 번, episode_ids 의 16 개 초과분.
   //     segment_end UNSPECIFIED·모르는 값은 CONTINUES 로 본다. 모르는 content_type 은 저장하되 재생 목록에서 뺀다.
-  //   - 어느 체류에도 연결되지 않은 조각은 서버 설정 시간(기본 24 h) 뒤 지운다.
+  //   - 수신 후 서버 설정 시간(기본 24 h)이 지나도 연결된 체류의 이벤트(STARTED·ENDED)가 하나도 저장되지 않은 조각
+  //     (episode_ids 가 비었거나, 그 체류의 메타가 끝내 오지 않음)은 지운다.
   // 모르는 서버(이 필드 이전)는 짝 없는 이벤트 클립으로 저장한다 → 엣지는 서버 구현 뒤에 켠다(CLIP_STAY_ENABLED, 기본 0).
   string recording_run_id = 14;
   // run 안 순번, 0 부터. recording_run_id 가 비어 있으면 의미 없음.
   int32  segment_index    = 15;
   SegmentEnd segment_end  = 16;
   // 이 조각 구간 [start_wall_ms, end_wall_ms) 동안 한 순간이라도 열려 있던(상한 전) 체류(LoiteringData.episode_id).
-  //   조각 도중 닫힌 체류도 적는다. 단 완전하지 않을 수 있다: run 도중 시작된 체류는 STARTED 가 체류 시작보다 늦게
+  //   체류는 ENDED.wall_time_unix_ms + POST 까지 열린 것으로 본다(POST 꼬리가 담긴 조각에도 적는다). 조각 도중 닫힌 체류도
+  //   적는다. 엣지는 최대 16 개까지 적는다. 단 완전하지 않을 수 있다: run 도중 시작된 체류는 STARTED 가 체류 시작보다 늦게
   //   판정되므로 그 앞부분(체류 시작 − PRE ~ 판정)이 담긴 이전 조각에는 적히지 않는다(엣지는 그것을 기다리지 않고 보낸다).
   // 서버 연결: (인증된 camera_id, episode_id) 로만 연결한다 — 다른 카메라 이벤트의 같은 episode_id 는 연결하지 않는다.
   //   그 episode_id 가 적힌 조각이 있는 run 마다, 그 run 안에서 [시작, 끝] 과 시각이 겹치는 조각을 모두 연결한다
   //   (다른 run 의 조각은 시각이 겹쳐도 연결하지 않는다).
   //     시작 = episode_start_wall_ms − PRE − 1 s(키프레임 정렬·시각 어긋남 여유). PRE 는 서버 설정(엣지 CLIP_PRE_LOITER_SEC 와 같은 값).
-  //     끝 = min(ENDED.wall_time_unix_ms + POST, 그 episode_id 가 적힌 마지막 조각의 end_wall_ms). ENDED 가 아직 없으면 뒤쪽.
+  //     끝 = min(ENDED.wall_time_unix_ms + POST, 그 run 에서 그 episode_id 가 적힌 마지막 조각의 end_wall_ms). ENDED 가 아직
+  //       없으면 뒤쪽.
   //       → 체류당 상한(엣지 CLIP_STAY_MAX_SEC, 기본 2 h)을 넘은 체류는 그 뒤 조각에 적히지 않으므로 서버 설정 없이도 상한에서 끊긴다.
   //   재생 in/out 도 같은 시각으로 계산한다. 조각 경계는 이벤트와 무관하므로 첫·마지막 조각 안의 오프셋으로 자르는 것은
   //   재생 쪽(대시보드 플레이어의 시작 위치·끝 정지, 또는 EXT-X-START)이 한다.
@@ -395,8 +398,9 @@ message ClipHeader {
   // 범위 확장(예정, 평가 뒤): 모든 이벤트의 영상을 조각으로 옮길 때 repeated string event_ids = 19 를 추가한다(아래 reserved).
   repeated string episode_ids = 17;
   // 조각이 fragmented MP4 일 때 파일 앞 init(ftyp + moov) 길이(바이트). 서버는 HLS 에서
-  //   EXT-X-MAP:BYTERANGE="<init>@0" 와 각 조각 EXT-X-BYTERANGE:"<total_bytes − init>@<init>" 로 쓴다
-  //   (조각마다 init 이 앞에 있어 단독 재생도 된다). MPEG-TS 면 0.
+  //   EXT-X-MAP:URI="<조각>",BYTERANGE="<init>@0" 와 각 조각 EXT-X-BYTERANGE:<total_bytes − init>@<init> 로 쓴다
+  //   (EXT-X-MAP 은 run 이 바뀌거나 EXT-X-DISCONTINUITY 마다 다시 쓴다. 조각마다 init 이 앞에 있어 단독 재생도 된다).
+  //   MPEG-TS 면 0.
   uint32 segment_init_size = 18;
   // 19 = event_ids(모든 이벤트를 조각으로 옮길 때). 그때 이 줄을 지우고 필드를 넣는다.
   reserved 19;
