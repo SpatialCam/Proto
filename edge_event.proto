@@ -223,7 +223,7 @@ message EventDTO {
   // box, frame_width/height, 그리고 이 이벤트 클립의 대표 프레임(ClipHeader.keyframe_jpeg)이 이 시점의 것이다.
   //   (UnknownDetected 는 얼굴 사진을 고른 프레임 = snapshot_jpeg·scene_jpeg 와 box 의 시점. present 의 시점은 위 present 주석을 따른다.)
   // wall_time_unix_ms(발생 시각)와의 관계: 판정 ≥ 발생. 엣지는 발생 시각을 판정보다 앞당겨 싣는다(행동 직전부터 보이게):
-  //   LOITERING STARTED = 체류 시작 − 0.5 s, FALL = 낙하 시작 − 1.0 s(≈ 판정 − 2.0 s),
+  //   LOITERING STARTED = 판정 − 3.5 s(≈ 체류 시작 − 0.5 s), FALL = 판정 − 2.0 s(≈ 낙하 창 시작 − 1.0 s),
   //   TRANSIT(SETTLED·EXITED_FRAME) = 출발(원래 자리의 마지막 반경 내 관측) − 0.5 s, 단 판정보다 5 s 넘게 앞서지 않는다
   //   (엣지 설정 EVENT_LEAD_TRANSIT_DEPART_SEC·EVENT_TRANSIT_BACK_MAX_SEC — 서버가 '발생 + 5 s' 안의 감지로 이름을 풀기 때문),
   //   UNKNOWN_DETECTED = 해석 시각, 사진이 더 늦은 프레임이면 판정 = 사진 시각(엣지 대기 상한 FACE_WAIT_SEC, 기본 30 s).
