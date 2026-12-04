@@ -370,9 +370,9 @@ message ReIdVector {
   repeated float values = 1;
 }
 
-// 프로필 생성 또는 갱신(이름 변경 포함). 같은 profile_id 가 다시 오면 이름만 갱신된다(적용 A) — 벡터를 바꾸려면 다시 만들기 쌍.
+// 프로필 생성 또는 갱신(이름 변경 포함). 같은 profile_id 가 다시 오면 이름만 갱신된다(적용 A) — 벡터를 바꾸려면 서버가 rebuild_version 을 올린다(다시 만들기).
 // 엣지 적용:
-//   A. 갤러리에 profile_id 가 이미 있음 → 이름을 갱신하고, merged_from 중 로컬에 남은 unknown 을 흡수한다.
+//   A. 갤러리에 profile_id 가 이미 있고 rebuild_version 이 저장값과 같음(아래 "다시 만들기") → 이름을 갱신하고, merged_from 중 로컬에 남은 unknown 을 흡수한다.
 //      embedding·sub_embeddings 는 쓰지 않는다(엣지가 쌓은 관측이 서버 사본보다 낫다).
 //   B. 없음 → 서버 벡터로 만든다: sub_embeddings 중 쓸 수 있는 원소마다 하위 대표 1개, 하나도 없으면 embedding 1개.
 //      그다음 merged_from 중 로컬에 남은 unknown 을 흡수한다(로컬 관측도 함께 넣는다 — 하위 대표가 max_subs 를 넘으면
@@ -385,16 +385,26 @@ message ReIdVector {
 // 다시 만들기(사용자가 합쳐진 후보를 뺌): 서버는 프로필마다 마지막으로 다시 만든 version(rebuild_version)을 기억한다.
 //   since_version(reset·since_version=0 이면 0 으로 본다) < rebuild_version 인 요청에는 그 프로필의 현재 Upsert 바로 앞에
 //   같은 version 의 ProfileRemove(p) 를 붙인다 — 그 뒤 이름이 바뀌어 version 이 올라가도 쌍은 유지된다(쌍의 version = 프로필의
-//   현재 version). 엣지는 한 응답을 순서대로 적용하므로 A 가 아니라 B 로 새로 만들어진다(뺀 후보의 벡터가 사라진다).
-//   p 가 없는 엣지에서는 Remove 가 무시되어 해가 없다.
-//   이미 적용한 다시 만들기는 건너뛴다: 쌍의 Remove·Upsert 에는 그 프로필의 rebuild_version 이 실린다. 엣지는 프로필마다
-//   마지막으로 받은 Upsert 의 rebuild_version 을 갤러리에 저장하고(적용 A·B 모두, 값을 그대로 덮어쓴다), Remove 의
-//   rebuild_version 이 그 값 이하이면 Remove 를 무시한다 → 이어지는 Upsert 는 적용 A. 그래서 since=0·reset 으로 쌍이 다시 와도
-//   엣지가 쌓은 관측이 사라지지 않고, 한 번도 적용하지 않은 엣지(새로 설치·뺀 뒤 처음 받음)만 B 로 다시 만든다.
-//   rebuild_version 을 모르는 옛 엣지는 쌍이 올 때마다 다시 만든다(관측이 서버 사본으로 돌아갈 뿐 해는 없다).
+//   현재 version). (옛 엣지) 한 응답을 순서대로 적용하므로 A 가 아니라 B 로 새로 만들어진다(뺀 후보의 벡터가 사라진다).
+//   (옛 엣지) p 가 없는 엣지에서는 Remove 가 무시되어 해가 없다.
+//   다시 만들지 여부는 엣지가 Upsert 로 판단한다: 모든 Upsert 에는 그 프로필의 rebuild_version 이 실린다(다시 만든 적 없으면 0).
+//   엣지는 프로필마다 마지막으로 적용한 Upsert 의 rebuild_version 을 갤러리에 함께 저장한다(값이 없는 옛 갤러리 파일은 0 으로 읽는다).
+//   갤러리에 p 가 있고 Upsert 의 rebuild_version 이 저장값과 다르면 → p 의 벡터(엣지가 쌓은 관측 포함)를 버리고 적용 B 로
+//   새로 만든다. 같으면 적용 A. 단 이 Upsert 에 쓸 수 있는 서버 벡터가 하나도 없으면 다시 만들지 않고 A 로 적용하며 저장값도
+//   바꾸지 않는다. 그 밖에는 적용 뒤 저장값 = Upsert 의 rebuild_version(프로필이 만들어졌을 때만 — B 가 아직 매칭할 수 없으면 저장 안 함).
+//   저장값은 갤러리·응답 version 과 같은 파일에 같은 시점에만 저장하고(응답 하나를 전부 적용한 뒤, reset 은 끝난 뒤),
+//   프로필이 지워지면 같이 지운다. 크래시하면 셋이 함께 옛값으로 돌아가 다시 받아 다시 만든다.
+//   그래서 since=0·reset·페이지 경계와 무관하게, 아직 적용하지 않은 다시 만들기만 한 번 적용되고 이미 적용한 엣지는 관측을 잃지 않는다.
+//   비교가 '크다'가 아니라 '다르다'인 이유: 서버 DB 를 백업에서 복원하면 rebuild_version 이 엣지 저장값보다 작아질 수 있다.
+//   서버는 rebuild_version > 0 인 프로필의 Upsert 에는 (쌍이 아니어도) 쓸 수 있는 embedding 을 반드시 싣는다.
+//   쌍(같은 version 의 Remove(p) + Upsert(p))은 rebuild_version 을 모르는 옛 엣지를 위한 것이다: 서버는 위 규칙
+//   (since_version < rebuild_version)대로 계속 보내고 Remove 에 rebuild_version(> 0)을 실어 표시한다. 새 엣지는 그 Remove 를
+//   항상 무시한다. 옛 엣지는 쌍이 올 때마다 다시 만들고(관측이 서버 사본으로 돌아갈 뿐), 전체 동기화가 여러 페이지로 나뉘어
+//   2페이지 이후(일반 증분)에 실린 프로필은 쌍이 빠져 다시 만들지 못한다(옛 엣지의 한계).
 //   서버는 이 Upsert 에 쓸 수 있는 embedding 을 반드시 싣는다 — 남은 후보로 그런 벡터를 만들 수 없으면 후보 빼기 자체를 거부한다
 //   (마지막 후보도 뺄 수 없다). 그래서 Remove 만 적용돼 p 가 사라지는 일은 없다.
-//   한계: 서버 DB 초기화(reset)로 rebuild_version 이 사라진 경우에만 예전 벡터가 남는다(이때 Upsert 의 rebuild_version 은 0).
+//   서버 DB 가 초기화·복원되어 rebuild_version 이 달라진 프로필은 값이 다르므로 서버 벡터로 한 번 다시 만들어진다
+//   (서버 벡터가 없으면 A — 이때만 예전 벡터가 남는다).
 // 옛 엣지(sub_embeddings 를 모름)는 B 에서 로컬 merged_from 이 남아 있으면 그것으로, 없으면 embedding(평균) 1개로 만든다
 //   — 옷이 다른 후보들의 평균이라 매칭이 약할 수 있다.
 message ProfileUpsert {
@@ -418,16 +428,18 @@ message ProfileUpsert {
   // 적용 B 에서만 쓴다. 비어 있으면 = 서버에 쓸 수 있는 후보 벡터가 없음 → embedding 으로 후퇴.
   // 크기: 원소 하나 ≈ 2 KB, Upsert 하나 최대 ≈ 18 KB. 서버는 응답 한 건을 약 3 MB 이하로 자른다(ProfileChangesResponse).
   repeated ReIdVector sub_embeddings = 5;
-  // 이 프로필의 rebuild_version(서버가 마지막으로 다시 만든 version, 다시 만든 적 없으면 0). 쌍이 아닌 Upsert 에도 싣는다.
-  // 엣지는 적용(A·B) 뒤 프로필별로 이 값을 그대로 저장한다 — 다시 만들기 쌍의 Remove 를 건너뛸지 판단하는 기준.
+  // 이 프로필의 rebuild_version(서버가 마지막으로 다시 만든 version, 없으면 0). 모든 Upsert 에 싣는다.
+  // 엣지: 갤러리에 이 프로필이 있고 저장된 값과 다르면 B 로 다시 만든다(위 "다시 만들기"). > 0 이면 embedding 은 비지 않는다.
   int64 rebuild_version = 6;
 }
 
-// 프로필 삭제(tombstone). 엣지는 그 프로필을 갤러리에서 지운다(없으면 무시).
+// 프로필 삭제(tombstone), 또는 다시 만들기 쌍의 앞 절반(옛 엣지용).
 message ProfileRemove {
   string profile_id = 1;
-  // 0 = 진짜 삭제(tombstone). > 0 = 다시 만들기 쌍의 Remove 이고 값은 그 프로필의 rebuild_version —
-  //   엣지에 저장된 그 프로필의 rebuild_version 이 이 값 이상이면 무시한다(이미 적용한 다시 만들기, ProfileUpsert 주석).
+  // 0 = 진짜 삭제: 엣지는 그 프로필과 저장된 rebuild_version 을 지운다(없으면 무시). 서버는 다시 만든 적이 있는 프로필의
+  //   삭제에도 반드시 0 을 싣는다.
+  // > 0 = 다시 만들기 쌍의 Remove(값 = 그 프로필의 rebuild_version). rebuild_version 을 아는 엣지는 항상 무시한다 —
+  //   다시 만들지는 이어지는 Upsert 의 rebuild_version 으로 판단한다.
   int64 rebuild_version = 2;
 }
 
@@ -454,7 +466,7 @@ message ProfileChangesResponse {
   //   쌍이 섞일 수 있다)다.
   // 엣지는 마지막 페이지까지 받은 뒤 이 목록에 끝내 없던 서버발 프로필만 지운다(로컬 Unknown 은 건드리지 않는다).
   //   목록에 있는 서버발 프로필은 ProfileUpsert 적용 A(이름 갱신 + 로컬 merged_from 흡수)를 따른다 — reset 자체는 다시 만들기가
-  //   아니다(서버에 rebuild_version 이 남아 있는 프로필만 쌍으로 온다).
+  //   아니다(rebuild_version 이 엣지 저장값과 다른 프로필만 다시 만들어진다).
   // 페이지가 나뉘면 reset=true 는 첫 페이지에만 온다. 이후 페이지는 반환된 version 으로 이어 요청한다.
   bool  reset    = 4;
 }
