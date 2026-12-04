@@ -94,16 +94,23 @@ message UnknownData {
   string profile_id      = 1;   // 엣지가 만든 임시 id (unknown-N, 카메라 로컬). 등록 시 서버가 이 id 로 이름을 붙임
   repeated float embedding = 2; // L2 정규화 Re-ID 특징 (OSNet 512-d) — 서버 Postgres(후보 제안·프로필 대표 임베딩). proto3 repeated 스칼라는 기본 packed
   bytes  snapshot_jpeg   = 3;   // 박스 crop JPEG — 등록 화면 썸네일
-  // embedding·snapshot_jpeg·scene_jpeg 는 생체 특징정보 — 프로필 삭제 시 서버가 원본(raw)에서도 지운다(Server DetectionEraser).
+  // embedding·snapshot_jpeg·scene_jpeg 는 생체 특징정보로 취급한다 — 서버는 후보(및 그 후보가 묶인 프로필)를 지울 때 셋을 모두 지운다.
+  //   embedding·snapshot_jpeg 는 원본(raw)에서도 지운다(Server DetectionEraser). scene_jpeg 는 raw 에 저장하지 않는다(아래).
   // 이 메시지에 얼굴·생체 관련 필드를 추가하면 서버의 삭제 규칙도 함께 갱신할 것.
   float  best_score      = 4;   // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있었음)
   string best_profile_id = 5;   // 그 후보 — 서버가 "혹시 이 사람?" 제안에 쓸 수 있음
   // 후보 사진을 고른 프레임의 전체 화면 JPEG — snapshot_jpeg 를 잘라 낸 바로 그 프레임(등록 화면 "장면 전체").
   // 시점·좌표: EventDTO.judged_wall_ms·box·frame_width/height 와 같은 프레임 → 수신 측은 이 화면에 box 를 그대로 그린다
   //   (축소 비율 = 이 JPEG 의 실제 폭 / frame_width). 다른 이벤트의 대표 프레임을 빌려 쓸 필요가 없다.
-  // 크기: 엣지가 클립 대표 프레임(ClipHeader.keyframe_jpeg)과 같은 축소로 줄여 보낸다. 수신 측 크기 상한은 서버 설정.
-  // 비어 있을 수 있음(구 엣지, 인코딩 실패) — 수신 측은 지금처럼 같은 사람의 가까운 이벤트 대표 프레임으로 후퇴한다.
-  // 필드 추가만 → 구 수신 측은 무시 (proto3 하위 호환). 얼굴이 담기므로 snapshot_jpeg 와 같은 삭제 규칙을 따른다.
+  // 크기: 엣지가 클립 대표 프레임(ClipHeader.keyframe_jpeg)과 같은 축소로 줄여 보낸다(보통 수십 KB). 엣지 쪽 크기 상한은 없다.
+  //   서버 gRPC 수신 상한은 16 MiB. 서버는 scene_jpeg 때문에 이벤트를 거부하지 않는다(못 쓰는 값이면 scene 만 버리고 수용).
+  //   상한을 넘어 RESOURCE_EXHAUSTED 가 오면: 1 MiB 넘는 레코드가 5회 연속 받으면 엣지는 그 레코드만 dead-letter 로 보낸다
+  //   (그보다 작은 레코드의 RESOURCE_EXHAUSTED 는 서버 과부하로 보고 재시도).
+  // 비어 있을 수 있음(구 엣지, 프레임 없음, 인코딩 실패, 엣지 outbox 적체(대기 ≥ 1000건) 중 생략) — 수신 측은 같은 사람의
+  //   가까운 이벤트 대표 프레임으로 후퇴한다. 엣지는 dead-letter 로 옮기는 레코드에서 scene_jpeg 를 지운다.
+  // 서버: 받은 즉시 object storage 로 옮기고 events.raw·DB 행에는 넣지 않는다. 그 후보의 embedding·snapshot_jpeg 와 같은 시점에
+  //   함께 지운다. 화면에 다른 사람이 함께 찍혀 있을 수 있다 — 그 사람의 삭제 요청으로는 지워지지 않는다(한계, 클립·keyframe_jpeg 와 같다).
+  // 필드 추가만 → 구 수신 측은 무시 (proto3 하위 호환). 배포 순서: 서버가 이 필드를 처리(저장·삭제)한 뒤에 엣지를 올린다.
   bytes  scene_jpeg      = 6;
 }
 
@@ -228,7 +235,8 @@ message EventDTO {
   //   클립 안 판정 위치(= judged_wall_ms − ClipHeader.start_wall_ms).
   // 0 = 모름(이 필드 이전의 엣지, 업그레이드 전에 엣지에 보관됐던 이벤트) → 수신 측은 wall_time_unix_ms 로 후퇴(기존 동작).
   // 엣지 클립 병합(ClipHeader.extra_event_ids): 클립의 대표 프레임은 대표 이벤트의 것 → 그 프레임 시각은 대표 EventDTO 의
-  //   judged_wall_ms 를 쓴다. extra 이벤트의 judged_wall_ms 는 그 이벤트 자신의 판정 시각이며(대표와 최대 병합 허용 차, 기본 1 s),
+  //   judged_wall_ms 를 쓴다. extra 이벤트의 judged_wall_ms 는 그 이벤트 자신의 판정 시각이며(세션 첫 요청과 최대 CLIP_MERGE_TOL_MS,
+  //   기본 2.5 s — 대표와의 차는 그보다 클 수 있다),
   //   start_wall_ms 와는 환산 순간이 달라 클립 안 위치 계산에 수 ms(시계 step 이 끼면 그만큼) 오차가 있을 수 있다.
   int64     judged_wall_ms = 20;
 }
@@ -240,7 +248,7 @@ message Ack {
 
 // ─────────────── 이벤트 클립 ───────────────
 //
-// 이벤트 1건당 클립 1개 (event_id 로 EventDTO 와 1:1 결합). 구간은 이벤트 전 PRE s + 후 POST s,
+// 이벤트 1건당 클립 1개 (event_id 로 EventDTO 와 결합. 엣지 클립 병합이면 extra_event_ids 로 N:1). 구간은 이벤트 전 PRE s + 후 POST s,
 // 시작은 키프레임에 맞추므로 요청보다 최대 GOP(≈1 s) 이를 수 있다(짧아지지는 않음).
 //
 // 수신 측 계약:
@@ -278,21 +286,23 @@ message ClipHeader {
   // 판정 시각이 가까운 이벤트들(예: 같은 도착의 Transit Settled 와 Loitering STARTED, 체류 끝과 나가는 Transit)이
   // 거의 같은 구간 클립을 각자 올리던 중복을 없앤다: 엣지는 클립 1개를 event_id(대표) + 여기 적힌 이벤트로 보낸다.
   // 엣지 병합 규칙(참고 — 서버는 결과만 믿는다):
-  //   - 판정 시각(max(발생, 판정)) 차가 CLIP_MERGE_TOL_MS(기본 2.5 s, 세션의 첫 요청 기준) 이하인 요청을 합친다.
+  //   - 판정 시각(judged_wall_ms, 모르면 발생 시각) 차가 CLIP_MERGE_TOL_MS(기본 2.5 s, 세션의 첫 요청 기준) 이하인 요청을 합친다.
   //   - 클립 창 = 합친 이벤트 창의 합집합(PRE 가 다른 이벤트도 각자 구간이 온전히 들어 있다). 마감은 끝 + 허용 차까지 기다린다.
   //   - 대표 = keyframe 있는 쪽 > Fall > Loitering STARTED > Transit > 먼저 온 쪽. 대표 외 이벤트는 자기 keyframe 을 보내지 않는다.
   //   - 서로 다른 사람(트랙)이 분명하면 한쪽에만 keyframe 이 있을 때만 합친다(둘 다 있으면 따로 클립). 트랙을 모르면 같은 사람으로 본다.
   //     keyframe 없는 요청은 같은 사람의 열린 클립이 있으면 그쪽에 붙는다. → 여기 적힌 이벤트가 대표와 다른 사람일 수 있다.
-  // 서버: 이 이벤트들도 같은 클립을 가리키게 연결한다(연결 표). 각 이벤트의 재생 위치는 그 이벤트의 wall_time − start_wall_ms 이고,
-  //   재생 시작점(그 이벤트 PRE 의 시작)은 서버가 이벤트 종류·phase 와 엣지와 같은 PRE 설정으로 계산한다.
-  // 모르는 서버(이 필드 이전)는 무시한다 → 여기 적힌 이벤트는 클립이 없는 것으로 보인다. event_id 와 중복되거나 비어 있는 값은
-  // 넣지 않는다. 최대 7개(엣지 제한).
+  // 서버: 이 이벤트들도 같은 클립을 가리키게 연결한다(연결 표). 각 이벤트의 재생 위치(감지 순간)는 그 이벤트의 wall_time − start_wall_ms.
+  //   재생 시작점 = max(0, 그 이벤트의 wall_time_unix_ms − PRE(종류·phase) − start_wall_ms). PRE 는 엣지 설정(CLIP_PRE_SEC,
+  //   CLIP_PRE_LOITER_SEC)과 같은 값을 서버 설정에 둔다(wire 에 없다 — 어긋나면 시작점만 틀리고 클립은 유효하다).
+  //   judged_wall_ms 는 여기에 쓰지 않는다. 병합하지 않은 클립에도 같은 식이다.
+  // 모르는 서버(이 필드 이전)는 무시한다 → 여기 적힌 이벤트는 클립이 없는 것으로 보인다. 그래서 엣지 병합은 서버가 연결을 구현한 뒤에 켠다.
+  // event_id 와 중복되거나 비어 있는 값은 넣지 않는다. 최대 7개(엣지 제한).
   // 서버 계약:
   //   - 순서: 여기 적힌 이벤트의 메타데이터(SendMetadata)가 클립보다 늦게 올 수 있다 → 연결은 이벤트 도착과 무관하게 남긴다.
   //   - 재전송: 같은 event_id 로 다시 오면(Transient 재시도) 연결도 같은 결과여야 한다(멱등).
   //   - 삭제: 클립은 연결된 이벤트가 하나라도 남아 있으면 지우지 않는다. 대표 이벤트만 지워도 다른 이벤트의 클립은 남는다.
   //   - keyframe_jpeg·event_wall_ms 는 대표 event_id 의 것이다. 여기 적힌 이벤트는 자기 썸네일이 없다(대표의 keyframe 을 쓰지 않는다 —
-  //     다른 사람·다른 순간일 수 있다).
+  //     다른 사람·다른 순간일 수 있다). 이미지 인덱싱도 하지 않는다(텍스트만).
   //   - 엣지에서 클립의 재시도·dead-letter 는 대표 event_id 하나로 관리된다 → 대표 클립을 거부하면 합쳐진 이벤트도 클립을 잃는다.
   repeated string extra_event_ids = 13;
 }
@@ -327,12 +337,15 @@ service EdgeEventService {
 //   등록은 드문 사건이라 장수명 스트림(keepalive, 재연결, 서버 측 구독자 관리)을 둘 이유가 없다.
 //   반영 지연 상한 = 주기. 실시간 push 가 필요해지면 별도 RPC 로 추가한다(이 RPC 는 그대로).
 //
-// version: 서버가 프로필 변경마다 부여하는 단조 증가 int64. 한 camera_id 안에서만 증가하면 충분하다
-//   (전역 시퀀스도 만족). 삭제도 version 을 먹는 tombstone 으로 남겨야 엣지가 삭제를 알 수 있다.
+// version: 서버가 프로필 변경마다 부여하는 단조 증가 int64(다시 만들기 쌍은 둘이 한 version). 한 camera_id 안에서만 증가하면
+//   충분하다(전역 시퀀스도 만족). 삭제도 version 을 먹는 tombstone 으로 남겨야 엣지가 삭제를 알 수 있다.
+//   서버는 tombstone 을 정리하지 않는다(정리하면 그 삭제가 오래 꺼져 있던 엣지에 전달되지 않는다).
 //
 // 엣지 적용 계약:
 //   - 변경 적용은 멱등이다. 엣지는 version 을 갤러리와 함께 저장하므로, 크래시 후 같은 변경을
 //     다시 받을 수 있다.
+//   - 엣지는 ProfileChange.version 이 아니라 응답의 version 만 저장하고, 응답 하나를 전부 적용한 뒤에 저장한다
+//     (다시 만들기 쌍의 중간 상태를 저장하지 않는다).
 //   - 등록된 프로필의 id 는 서버가 발급한다(불투명 문자열). 이후 EventDTO.profile_id 는 이 id,
 //     profile_known=true 로 나간다. 엣지 로컬 unknown-N 은 merged_from 으로만 참조된다.
 //
@@ -342,9 +355,13 @@ service EdgeEventService {
 
 message ProfileChangesRequest {
   string camera_id     = 1;
-  int64  since_version = 2;   // 엣지가 마지막으로 적용한 version. 0 = 처음(전체 요청)
-  // 응답 1건의 변경 상한. 0 = 서버 기본(100). 서버 상한 150.
-  // 서버는 이와 별도로 응답 크기를 약 3 MB 로 자른다(같은 version 은 가르지 않으므로 조금 넘을 수 있다) — 엣지 수신 상한은 그보다 크게.
+  // 엣지가 마지막으로 적용한 version. 0 = 처음(전체 요청: 재설치·엣지 resync 포함) — 응답은 삭제를 뺀 현재 상태이고,
+  // 엣지는 reset 플래그와 무관하게 reset 과 같이(mark/sweep) 처리한다.
+  int64  since_version = 2;
+  // 응답 1건의 변경 상한. 0 = 서버 기본(100). 서버 상한 150. 다시 만들기 쌍을 가르지 않기 위해 1개 넘을 수 있다 —
+  // 엣지는 개수를 검증하지 않는다.
+  // 서버는 이와 별도로 응답 크기를 약 3 MB 로 자른다(같은 version 은 가르지 않으므로 조금 넘을 수 있다). 3 MB + 한 쌍은
+  // gRPC 기본 수신 상한 4 MiB 아래지만, 엣지 수신 상한은 그보다 크게(8 MiB) 둔다.
   int32  max_changes   = 3;
 }
 
@@ -353,7 +370,7 @@ message ReIdVector {
   repeated float values = 1;
 }
 
-// 프로필 생성 또는 갱신(이름 변경 포함). 같은 profile_id 가 다시 오면 덮어쓴다.
+// 프로필 생성 또는 갱신(이름 변경 포함). 같은 profile_id 가 다시 오면 이름만 갱신된다(적용 A) — 벡터를 바꾸려면 다시 만들기 쌍.
 // 엣지 적용:
 //   A. 갤러리에 profile_id 가 이미 있음 → 이름을 갱신하고, merged_from 중 로컬에 남은 unknown 을 흡수한다.
 //      embedding·sub_embeddings 는 쓰지 않는다(엣지가 쌓은 관측이 서버 사본보다 낫다).
@@ -362,14 +379,19 @@ message ReIdVector {
 //      엣지 규칙대로 가장 오래 매칭 안 된 것부터 버린다. 서버 사본은 매칭 기록이 없어 먼저 버려진다).
 //      서버 벡터가 하나도 없으면 로컬 unknown 만으로 만들고, 그것도 없으면 아직 매칭할 수 없다(다음 변경을 기다린다).
 // 쓸 수 있는 벡터(embedding·sub_embeddings 의 각 원소 공통): 차원 = 엣지 갤러리 차원(갤러리가 비었으면 512),
-//   모든 원소가 유한, L2 norm 0.9–1.1. 아니면 그 벡터만 무시한다. 엣지는 받은 벡터를 다시 정규화한다.
+//   모든 원소가 유한, L2 norm 0.9–1.1(경계 제외). 아니면 그 벡터만 무시한다. 엣지는 받은 벡터를 다시 정규화한다.
+//   서버 쪽 기준도 같다(차원 = 512).
 //
-// 다시 만들기(사용자가 합쳐진 후보를 뺌): 서버는 같은 version 으로 ProfileRemove(p) 다음 ProfileUpsert(p) 를 보낸다.
-//   엣지는 한 응답을 순서대로 적용하므로 A 가 아니라 B 로 새로 만들어진다(뺀 후보의 벡터가 사라진다).
-//   서버는 이 Upsert 에 쓸 수 있는 embedding 을 항상 싣는다 — Remove 만 적용돼 p 가 사라지는 일이 없게.
-//   한계: 전체 응답(since_version=0, reset)에는 이 쌍이 없다. 이미 p 를 가진 엣지가 reset 으로 다시 받으면 A 를 따라
-//   예전 벡터가 남는다(reset 은 서버 DB 초기화라 서버에도 다시 만든 기록이 없다).
-// 옛 엣지(sub_embeddings 를 모름)는 B 에서 embedding(평균) 1개로 만든다 — 옷이 다른 후보들의 평균이라 매칭이 약할 수 있다.
+// 다시 만들기(사용자가 합쳐진 후보를 뺌): 서버는 프로필마다 마지막으로 다시 만든 version(rebuild_version)을 기억한다.
+//   since_version(reset·since_version=0 이면 0 으로 본다) < rebuild_version 인 요청에는 그 프로필의 현재 Upsert 바로 앞에
+//   같은 version 의 ProfileRemove(p) 를 붙인다 — 그 뒤 이름이 바뀌어 version 이 올라가도 쌍은 유지된다(쌍의 version = 프로필의
+//   현재 version). 엣지는 한 응답을 순서대로 적용하므로 A 가 아니라 B 로 새로 만들어진다(뺀 후보의 벡터가 사라진다).
+//   p 가 없는 엣지에서는 Remove 가 무시되어 해가 없다.
+//   서버는 이 Upsert 에 쓸 수 있는 embedding 을 반드시 싣는다 — 남은 후보로 그런 벡터를 만들 수 없으면 후보 빼기 자체를 거부한다
+//   (마지막 후보도 뺄 수 없다). 그래서 Remove 만 적용돼 p 가 사라지는 일은 없다.
+//   한계: 서버 DB 초기화(reset)로 rebuild_version 이 사라진 경우에만 예전 벡터가 남는다.
+// 옛 엣지(sub_embeddings 를 모름)는 B 에서 로컬 merged_from 이 남아 있으면 그것으로, 없으면 embedding(평균) 1개로 만든다
+//   — 옷이 다른 후보들의 평균이라 매칭이 약할 수 있다.
 message ProfileUpsert {
   string profile_id   = 1;    // 서버 발급, 불투명 문자열
   string display_name = 2;    // 사용자가 붙인 이름
@@ -384,8 +406,10 @@ message ProfileUpsert {
   //   (엣지 갤러리는 정상 종료 때만 저장 → 크래시/전원 차단·Top-N 축출·재설치 뒤 복구에도 쓰인다.)
   // 비어 있을 수 있다(다시 만들기 Upsert 에서는 비지 않는다).
   repeated float embedding = 4;
-  // 하위 대표 벡터들 = 이 프로필에 지금 묶인 후보(UnknownDetected)의 임베딩, 후보마다 하나, 최근 감지부터 최대 8개
-  // (엣지 갤러리 max_subs 와 같은 값). 옷이 다른 후보들을 평균 하나로 합치면 어느 옷과도 덜 닮기 때문이다.
+  // 하위 대표 벡터들 = 이 프로필에 지금 묶인 후보(UnknownDetected 이벤트 1건 = 후보 1개, 이 계정의 모든 카메라)의 임베딩.
+  // 순서 = EventDTO.wall_time_unix_ms 내림차순(같으면 event_id 내림차순), 앞에서 최대 8개(엣지 갤러리 max_subs 와 같은 값).
+  // 쓸 수 없는 임베딩의 후보는 건너뛰고 센다. 엣지는 max_subs 가 더 작으면 앞에서부터 취한다.
+  // 옷이 다른 후보들을 평균 하나로 합치면 어느 옷과도 덜 닮기 때문이다.
   // 적용 B 에서만 쓴다. 비어 있으면 = 서버에 쓸 수 있는 후보 벡터가 없음 → embedding 으로 후퇴.
   // 크기: 원소 하나 ≈ 2 KB, Upsert 하나 최대 ≈ 18 KB. 서버는 응답 한 건을 약 3 MB 이하로 자른다(ProfileChangesResponse).
   repeated ReIdVector sub_embeddings = 5;
@@ -415,9 +439,11 @@ message ProfileChangesResponse {
   int64 version  = 2;
   bool  has_more = 3;   // true 면 엣지는 주기를 기다리지 않고 version 으로 바로 다시 요청
   // true = since_version 기준의 변경분을 줄 수 없다(서버 DB 초기화로 엣지 version 이 더 크다).
-  //   이때 changes 는 since_version=0 으로 본 전체 현재 상태(삭제 제외)다.
+  //   이때 changes 는 since_version=0 으로 본 전체 현재 상태(삭제 제외 — 이어 받는 페이지는 일반 증분이라 Remove·다시 만들기
+  //   쌍이 섞일 수 있다)다.
   // 엣지는 마지막 페이지까지 받은 뒤 이 목록에 끝내 없던 서버발 프로필만 지운다(로컬 Unknown 은 건드리지 않는다).
-  //   목록에 있는 서버발 프로필은 ProfileUpsert 적용 A(이름 갱신 + 로컬 merged_from 흡수)를 따른다 — reset 은 다시 만들기가 아니다.
+  //   목록에 있는 서버발 프로필은 ProfileUpsert 적용 A(이름 갱신 + 로컬 merged_from 흡수)를 따른다 — reset 자체는 다시 만들기가
+  //   아니다(서버에 rebuild_version 이 남아 있는 프로필만 쌍으로 온다).
   // 페이지가 나뉘면 reset=true 는 첫 페이지에만 온다. 이후 페이지는 반환된 version 으로 이어 요청한다.
   bool  reset    = 4;
 }
