@@ -67,10 +67,10 @@ message LoiteringData {
   bool metric_3d   = 3;   // anchor가 3D relative(m) 인지(false=2D image px, z 미사용)
 
   LoiteringPhase phase = 4;
-   // STARTED 와 ENDED 를 묶는 키. "<camera_id>-<process_start_unix_ms>-ep<seq>" — event_id 와
+  // STARTED 와 ENDED 를 묶는 키. "<camera_id>-<process_start_unix_ms>-ep<seq>" — event_id 와
   // 같은 접두어라 재시작 간 충돌 없음. 서버는 불투명 문자열로만 다룰 것.
   //   예외: 카메라 연속 녹화 조각과의 연결은 (인증된 camera_id, episode_id) 로만 한다(ClipHeader.episode_ids 주석).
-  // 엣지가 체류 중 종료/크래시하면 ENDED 는 오지 않는다 → "미종료" 상태 허용.
+  // 엣지가 체류 중 강제 종료·크래시하면 ENDED 는 오지 않는다 → "미종료" 상태 허용(일반 종료는 ENDED 를 낸다).
   string episode_id = 5;
   // 체류(정착 구간)가 시작된 벽시계 시각(Unix ms). STARTED·ENDED 둘 다 같은 값을 싣는다.
   //   STARTED 의 wall_time_unix_ms 는 이 값 − 0.5 s 이다(EventDTO.judged_wall_ms 주석).
@@ -344,13 +344,15 @@ message ClipHeader {
   //   안이면(CONTINUES 는 다음 index 를 약속한다) 첫 GOP(≈1 s)만 담은 짧은 RUN_END 조각을 하나 더 보내고 그 체류도 적는다
   //   → RUN_END 조각이 체류 끝보다 뒤일 수 있다(서버 연결의 끝이 잘라 낸다).
   //   녹화가 멈췄다 다시 시작하면 새 run 이고, run 사이는 이어지지 않는다. run 끼리 시각은 겹칠 수 있다: run 이 끝난 직후
-  //   시작한 체류는 새 run 을 자기 시작 − PRE 부터 열므로 앞 run 의 끝과 몇 초 겹친다(재생 [실측-Jetson] 전환 6번 중 4번,
+  //   시작한 체류는 새 run 을 자기 시작 − PRE 부터 열므로 앞 run 의 끝과 몇 초 겹친다(리플레이 [실측-Jetson] 전환 6번 중 4번,
   //   2.7–5.5 s). 서버는 run 별로 연결·재생하므로 문제없다.
   //   일반 종료(SIGINT·SIGTERM·파일 끝)와 입력 끊김이면 엣지는 열린 체류마다 ENDED 를 낸 뒤 마지막 조각을
   //   INTERRUPTED(truncated)로 닫으므로, 보통 한 체류는 한 run 안에만 있다.
-  //   강제 종료(SIGKILL·크래시·전원)면 ENDED 도 INTERRUPTED 조각도 없이 마지막 조각이 CONTINUES 로 남는다(엣지 이벤트 큐가
-  //   넘쳐 ENDED 가 버려질 때도 같다). 서버는 아래 "run 의 끝"(설정 시간 동안 다음 조각 없음)을 그 run 의 끝이자 거기 적힌
-  //   체류의 재생 끝으로 본다 — 연결의 끝 = 그 episode_id 가 적힌 마지막 조각의 end_wall_ms(ENDED 가 없을 때의 규칙 그대로).
+  //   강제 종료(SIGKILL·크래시·전원)면 ENDED 도 INTERRUPTED 조각도 없이 마지막 조각이 CONTINUES 로 남는다. 서버는 아래
+  //   "run 의 끝"(설정 시간 동안 다음 조각 없음)을 그 run 의 끝이자 거기 적힌 체류의 재생 끝으로 본다 — 연결의 끝 = 그
+  //   episode_id 가 적힌 마지막 조각의 end_wall_ms(ENDED 가 없을 때의 규칙 그대로). 이 판단은 잠정이다: 업로드가 밀려 늦게
+  //   온 조각·ENDED 가 있으면 다시 계산한다(상태로 굳히지 않는다).
+  //   엣지 이벤트 큐가 넘쳐 ENDED 만 버려지면 run 은 RUN_END 로 끝나도 그 체류의 ENDED 는 없다 — 연결의 끝은 같은 규칙.
   // run 안에서는 segment_index 가 0 부터 1 씩 늘고 end_wall_ms(k) == start_wall_ms(k+1) — 겹침·틈 0.
   //   조각의 end_wall_ms 는 배타적 끝 = 다음 조각 첫 키프레임 시각(마지막 조각은 마지막 프레임 + 1 프레임 길이) →
   //   조각 길이(HLS EXTINF) = end_wall_ms − start_wall_ms.
@@ -361,7 +363,8 @@ message ClipHeader {
   // 조각일 때 다른 필드:
   //   content_type = "video/mp2t"(MPEG-TS, 기본) 또는 "video/mp4"(fragmented MP4 — segment_init_size 참고).
   //     이벤트 클립의 faststart MP4 와 형식이 다르다(TS 는 브라우저 <video> 로 직접 열리지 않는다 — HLS 로 재생).
-  //     TS 는 조각마다 PAT/PMT 부터 시작하고 continuity counter·PCR 도 조각마다 새로 시작한다. PTS 는 run 안에서 이어지며
+  //     TS 는 조각마다 PAT/PMT 부터 시작하고 continuity counter 는 조각마다 다시 센다(EXT-X-DISCONTINUITY 없이 —
+  //     hls.js 재생 확인 [합성, 노트북 Chrome], Safari 미확인). PTS 는 run 안에서 이어지며
   //     3600 s 에서 시작한다(33 비트라 run 이 약 25.5 h 를 넘으면 돌아간다 — 체류가 계속 겹쳐 이어질 때만 해당).
   //   event_id = "<recording_run_id>-s<segment_index>"(엣지 스풀 키. 접두어 계약을 만족하며 EventDTO 와 결합하지 않는다).
   //   event_wall_ms = start_wall_ms. keyframe_jpeg·extra_event_ids 는 비운다(실려 와도 서버는 버린다).
@@ -377,13 +380,16 @@ message ClipHeader {
   //     끝난 것으로 보고 재생 목록에 EXT-X-ENDLIST 를 붙인다. 그 뒤 늦게 온 조각도 저장·연결하고, 재생 목록은 요청 때마다
   //     다시 만든다.
   //   - 접두어 검사(PERMISSION_DENIED)가 먼저다. 그다음 INVALID_ARGUMENT(엣지 dead-letter):
-  //     recording_run_id 가 위 형식(인증된 camera_id + "-" + 숫자 + "-r" + 숫자)이 아니거나 200 자 초과,
-  //     episode_ids 의 원소가 128 자 초과(EventDTO.event_id 와 같은 상한), segment_index < 0, event_id ≠ "<recording_run_id>-s<segment_index>",
+  //     recording_run_id 에서 "<인증된 camera_id>-" 를 뗀 나머지가 ^[0-9]+-r[0-9]+$ 에 전체 일치하지 않음,
+  //     recording_run_id 또는 episode_ids 의 원소가 128 자 초과이거나 ASCII 가 아닌 문자를 포함
+  //     (camera_id 는 서버 출고 규칙 [A-Za-z0-9._:-]{1,64} 라 정상 id 는 넘지 않는다),
+  //     segment_index < 0, event_id ≠ "<recording_run_id>-s<segment_index>",
   //     end_wall_ms ≤ start_wall_ms, segment_init_size ≥ total_bytes, "video/mp2t" 인데 segment_init_size ≠ 0,
   //     "video/mp4" 조각인데 segment_init_size = 0.
   //   - 버리고 수용: 조각의 keyframe_jpeg·extra_event_ids, recording_run_id 가 빈 클립의 15–18 번, episode_ids 의 16 개 초과분.
   //     segment_end UNSPECIFIED·모르는 값은 CONTINUES 로 본다. 모르는 content_type 은 저장하되 재생 목록에서 뺀다.
-  //   - 수신 후 서버 설정 시간(기본 24 h)이 지나도 연결된 체류의 이벤트(STARTED·ENDED)가 하나도 저장되지 않은 조각
+  //   - 수신 후 서버 설정 시간(기본 24 h)이 지나도 연결된 체류(episode_ids 에 적혔거나 아래 시각 창으로 연결된 체류 —
+  //     둘 중 하나면 된다)의 이벤트(STARTED·ENDED)가 하나도 저장되지 않은 조각
   //     (episode_ids 가 비었거나, 그 체류의 메타가 끝내 오지 않음)은 지운다.
   // 모르는 서버(이 필드 이전)는 짝 없는 이벤트 클립으로 저장한다 → 엣지는 서버 구현 뒤에 켠다(CLIP_STAY_ENABLED, 기본 0).
   string recording_run_id = 14;
@@ -393,14 +399,17 @@ message ClipHeader {
   // 이 조각 구간 [start_wall_ms, end_wall_ms) 동안 한 순간이라도 열려 있던(상한 전) 체류(LoiteringData.episode_id).
   //   체류는 ENDED.wall_time_unix_ms + POST 까지 열린 것으로 본다(POST 꼬리가 담긴 조각에도 적는다). 조각 도중 닫힌 체류도
   //   적는다. 엣지는 최대 16 개까지 적는다: 열린 체류가 16 개일 때 새로 열린 17 번째 이후 체류는 조각으로 덮지 않고(그 ENDED
-  //   는 자기 이벤트 클립을 받는다), 한 조각에서 16 개를 넘으면 먼저 적힌 16 개만 남긴다(엣지 warn 로그·통계).
+  //   는 자기 이벤트 클립을 받는다), 한 조각에서 16 개를 넘으면 먼저 적힌 16 개만 남긴다(엣지 warn 로그·통계) — 그렇게
+  //   빠진 체류가 그 조각 구간에만 걸쳐 있었다면 그 부분 영상은 조각에도 ENDED 클립에도 없다(드묾).
   //   넘치게 적힐 수 있다: ENDED 는 체류 끝보다 늦게 확정되므로(판정 보류 등) 그 사이 조각에도 그 체류가 적힌다 —
   //   서버 연결의 끝 = min(ENDED + POST, …) 가 흡수한다.
-  //   모자랄 수도 있다: run 도중 시작된 체류는 STARTED 가 체류 시작보다 늦게
-  //   판정되므로 그 앞부분(체류 시작 − PRE ~ 판정)이 담긴 이전 조각에는 적히지 않는다(엣지는 그것을 기다리지 않고 보낸다).
+  //   모자랄 수도 있다: run 도중 시작된 체류는 STARTED 가 체류 시작보다 늦게 판정되므로 그 앞부분(체류 시작 − PRE ~ 판정)이
+  //   담긴 이전 조각에는 적히지 않는다(엣지는 그것을 기다리지 않고 보낸다).
   // 서버 연결: (인증된 camera_id, episode_id) 로만 연결한다 — 다른 카메라 이벤트의 같은 episode_id 는 연결하지 않는다.
   //   그 episode_id 가 적힌 조각이 있는 run 마다, 그 run 안에서 [시작, 끝] 과 시각이 겹치는 조각을 모두 연결한다
-  //   (다른 run 의 조각은 시각이 겹쳐도 연결하지 않는다).
+  //   (다른 run 의 조각은 시각이 겹쳐도 연결하지 않는다). 겹침 = 조각 start_wall_ms < 끝 이고 end_wall_ms > 시작
+  //   (조각 시작 == 끝 이면 겹치지 않는다 — 체류 끝 뒤의 짧은 RUN_END 조각은 시각 창에 들지 않아 재생에는 쓰이지 않고,
+  //   보관(고아 규칙)에서만 기재로 연결된 것으로 친다).
   //     시작 = episode_start_wall_ms − PRE − 1 s(키프레임 정렬·시각 어긋남 여유). PRE 는 서버 설정(엣지 CLIP_PRE_LOITER_SEC 와 같은 값).
   //     끝 = min(ENDED.wall_time_unix_ms + POST, 그 run 에서 그 episode_id 가 적힌 마지막 조각의 end_wall_ms). ENDED 가 아직
   //       없으면 뒤쪽.
