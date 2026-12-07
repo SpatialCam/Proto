@@ -472,7 +472,8 @@ service EdgeEventService {
 //   - 엣지는 ProfileChange.version 이 아니라 응답의 version 만 저장하고, 응답 하나를 전부 적용한 뒤에 저장한다
 //     (다시 만들기 쌍의 중간 상태를 저장하지 않는다).
 //   - 등록된 프로필의 id 는 서버가 발급한다(불투명 문자열). 이후 EventDTO.profile_id 는 이 id,
-//     profile_known=true 로 나간다. 엣지 로컬 unknown-N 은 merged_from 으로만 참조된다.
+//     profile_known=true 로 나간다. 엣지 로컬 unknown-N 은 merged_from 으로 참조되고, 예외로 ProfileRemove.profile_id 에
+//     올 수 있다(사용자가 이름 없는 후보를 지움 → 엣지가 그 로컬 Unknown 을 잊는다. ProfileRemove 참고).
 //
 // 상태 코드: SendMetadata 와 같은 분류. 일시 장애 = UNAVAILABLE(다음 주기에 재시도).
 //   camera_id 공백 = INVALID_ARGUMENT. 서버 미구현 = UNIMPLEMENTED(엣지는 보관 중인 프로필로
@@ -480,8 +481,9 @@ service EdgeEventService {
 
 message ProfileChangesRequest {
   string camera_id     = 1;
-  // 엣지가 마지막으로 적용한 version. 0 = 처음(전체 요청: 재설치·엣지 resync 포함) — 응답은 삭제를 뺀 현재 상태이고,
-  // 엣지는 reset 플래그와 무관하게 reset 과 같이(mark/sweep) 처리한다.
+  // 엣지가 마지막으로 적용한 version. 0 = 처음(전체 요청: 재설치·엣지 resync 포함) — 응답은 프로필 삭제를 뺀 현재 상태이고,
+  // 엣지는 reset 플래그와 무관하게 reset 과 같이(mark/sweep) 처리한다. 예외: 로컬 Unknown 을 잊게 하는 ProfileRemove
+  // (profile_id = 로컬 unknown id, rebuild_version 0)는 since_version = 0 응답에도 실린다 — sweep 대상(서버발 프로필)과 무관하다.
   int64  since_version = 2;
   // 응답 1건의 변경 상한. 0 = 서버 기본(100). 서버 상한 150. 다시 만들기 쌍을 가르지 않기 위해 1개 넘을 수 있다 —
   // 엣지는 개수를 검증하지 않는다.
@@ -558,7 +560,13 @@ message ProfileUpsert {
   int64 rebuild_version = 6;
 }
 
-// 프로필 삭제(tombstone), 또는 다시 만들기 쌍의 앞 절반(옛 엣지용).
+// 프로필 삭제(tombstone), 다시 만들기 쌍의 앞 절반(옛 엣지용), 또는 로컬 Unknown 잊기.
+// 로컬 Unknown 잊기: profile_id 가 서버 프로필 id 가 아니라 이 카메라의 로컬 Unknown id(unknown-...)다 — 사용자가 이름 없는
+//   후보를 지웠다. rebuild_version 은 항상 0. 엣지는 일반 삭제처럼 그 id 를 갤러리에서 지우고(없으면 무시), 지운 id 를
+//   기억하지 않는다(tombstone 아님). 그 사람이 다시 보이면 새 로컬 id 의 새 Unknown 이 된다(화면 안에 있으면 곧바로).
+//   서버는 그 로컬 id 의 더 나중 감지가 없을 때만 내고(as-of), unknown- 으로 시작하는 id 에만 낸다.
+//   로컬 id 는 64비트 무작위라 번호 재사용은 무시할 수준이다. 그래도 감지보다 동기화가 먼저 와서 같은 id 의 새 사람이
+//   지워지면, 그 사람은 새 id 로 다시 감지된다(잘못된 이름은 붙지 않는다).
 message ProfileRemove {
   string profile_id = 1;
   // 0 = 진짜 삭제: 엣지는 그 프로필과 저장된 rebuild_version 을 지운다(없으면 무시). 서버는 다시 만든 적이 있는 프로필의
@@ -587,9 +595,9 @@ message ProfileChangesResponse {
   int64 version  = 2;
   bool  has_more = 3;   // true 면 엣지는 주기를 기다리지 않고 version 으로 바로 다시 요청
   // true = since_version 기준의 변경분을 줄 수 없다(서버 DB 초기화로 엣지 version 이 더 크다).
-  //   이때 changes 는 since_version=0 으로 본 전체 현재 상태(삭제 제외 — 이어 받는 페이지는 일반 증분이라 Remove·다시 만들기
-  //   쌍이 섞일 수 있다)다.
-  // 엣지는 마지막 페이지까지 받은 뒤 이 목록에 끝내 없던 서버발 프로필만 지운다(로컬 Unknown 은 건드리지 않는다).
+  //   이때 changes 는 since_version=0 으로 본 전체 현재 상태(프로필 삭제 제외 — 이어 받는 페이지는 일반 증분이라 Remove·다시
+  //   만들기 쌍이 섞일 수 있다)다. 로컬 Unknown 잊기 Remove 는 reset 페이지에도 실릴 수 있다(sweep 과 무관).
+  // 엣지는 마지막 페이지까지 받은 뒤 이 목록에 끝내 없던 서버발 프로필만 지운다(이 sweep 은 로컬 Unknown 을 건드리지 않는다).
   //   목록에 있는 서버발 프로필은 ProfileUpsert 적용 A(이름 갱신 + 로컬 merged_from 흡수)를 따른다 — reset 자체는 다시 만들기가
   //   아니다(rebuild_version 이 엣지 저장값과 다른 프로필만 다시 만들어진다).
   // 페이지가 나뉘면 reset=true 는 첫 페이지에만 온다. 이후 페이지는 반환된 version 으로 이어 요청한다.
